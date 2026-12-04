@@ -1,18 +1,18 @@
 # Copyright © 2024 Apple Inc.
 
 import math
-import sys
+import tempfile
+import types
 import unittest
 from contextlib import contextmanager
-from io import StringIO
-from unittest.mock import ANY, MagicMock
+from unittest.mock import ANY, MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as opt
 from mlx.utils import tree_flatten
 
-from mlx_lm import lora, tuner
+from mlx_lm import lora, tuner, utils
 from mlx_lm.tuner.dora import DoRAEmbedding, DoRALinear
 from mlx_lm.tuner.lora import LoRAEmbedding, LoRALinear
 from mlx_lm.tuner.trainer import evaluate
@@ -108,6 +108,60 @@ class TestLora(unittest.TestCase):
         model = gpt_neox.Model(args)
         model.freeze()
         tuner.utils.linear_to_lora_layers(model, num_lora_layers, params)
+
+    def test_bailing_moe_v3(self):
+        from mlx_lm.models import bailing_moe_v3
+
+        args = bailing_moe_v3.ModelArgs(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=32,
+            moe_intermediate_size=32,
+            moe_shared_expert_intermediate_size=32,
+            num_hidden_layers=4,
+            num_attention_heads=1,
+            num_experts=4,
+            num_experts_per_tok=2,
+            num_shared_experts=1,
+            n_group=2,
+            topk_group=1,
+            layer_group_size=4,
+            head_dim=32,
+            q_lora_rank=32,
+            kv_lora_rank=32,
+            qk_nope_head_dim=16,
+            qk_rope_head_dim=16,
+            v_head_dim=32,
+        )
+        lora_config = {
+            "keys": ["attention.q_proj", "attention.q_a_proj"],
+            "rank": 4,
+            "scale": 1.0,
+            "dropout": 0.0,
+        }
+
+        def check_lora_layers(model, quantized=False):
+            model.freeze()
+            tuner.utils.linear_to_lora_layers(
+                model, args.num_hidden_layers, lora_config
+            )
+            model.train()
+            q_proj = model.layers[0].attention.q_proj
+            q_a_proj = model.layers[3].attention.q_a_proj
+            self.assertIsInstance(q_proj, LoRALinear)
+            self.assertIsInstance(q_a_proj, LoRALinear)
+            if quantized:
+                self.assertIsInstance(q_proj.linear, nn.QuantizedLinear)
+
+        check_lora_layers(bailing_moe_v3.Model(args))
+        fp8_model, _ = utils.quantize_model(
+            bailing_moe_v3.Model(args),
+            {},
+            group_size=32,
+            bits=8,
+            mode="mxfp8",
+        )
+        check_lora_layers(fp8_model, quantized=True)
 
     def test_lora_embedding(self):
         num_embeddings = 256
@@ -230,7 +284,6 @@ class TestDora(unittest.TestCase):
         )
 
         # Recomputes m when changing Linear
-        inital_m = dora_lin.m
         lin = nn.Linear(10, 10)
         dora_lin.set_linear(lin)
         self.assertTrue(mx.allclose(dora_lin.m, mx.linalg.norm(lin.weight, axis=1)))
@@ -445,6 +498,37 @@ class TestScheduleConfig(unittest.TestCase):
             comm_group=ANY,
         )
         self.assertEqual(mock_default_loss.call_count, 3)
+
+
+class TestTrainModel(unittest.TestCase):
+    def test_clear_cache_threshold_reaches_trainer(self):
+        from mlx_lm.models import llama
+
+        model = llama.Model(
+            llama.ModelArgs(
+                model_type="llama",
+                hidden_size=64,
+                num_hidden_layers=2,
+                intermediate_size=128,
+                num_attention_heads=4,
+                rms_norm_eps=1e-5,
+                vocab_size=100,
+            )
+        )
+        with tempfile.TemporaryDirectory() as adapter_path:
+            args = types.SimpleNamespace(
+                **{
+                    **lora.CONFIG_DEFAULTS,
+                    "num_layers": 2,
+                    "adapter_path": adapter_path,
+                    "clear_cache_threshold": 1 << 30,
+                }
+            )
+            with patch("mlx_lm.lora.train") as mock_train:
+                lora.train_model(args, model, [], [])
+
+        training_args = mock_train.call_args.kwargs["args"]
+        self.assertEqual(training_args.clear_cache_threshold, 1 << 30)
 
 
 if __name__ == "__main__":
